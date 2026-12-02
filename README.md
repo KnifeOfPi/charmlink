@@ -97,7 +97,7 @@ who saw the OS "Open in app?" dialog and lingered.
 - **Verified Badge** — Blue checkmark SVG (Twitter-style) next to creator name, toggled per creator
 
 ### Typography & Fonts
-- **Google Fonts** — 6 font options per creator: Inter, Poppins, Playfair Display, Roboto, Montserrat, Dancing Script. Loaded dynamically via Google Fonts CDN.
+- **Creator fonts** — 6 font options in the admin: Inter, Poppins, Playfair Display, Roboto, Montserrat, Dancing Script (`lib/fonts.ts` defines 15, the rest settable via the API). **Self-hosted** from `assets/fonts/` with `next/font/local` since 2026-10-07. They used to come from `next/font/google`, which downloads every file from Google during each build, and one failed download failed the whole build.
 
 ### Location
 - **Location Pill** — Styled rounded pill with map pin SVG icon, positioned above the avatar. Custom background color configurable per creator.
@@ -319,7 +319,8 @@ Readout lives at `/admin/experiment`: arm assignment, daily breakdown, and the
 - **Database**: PostgreSQL (Supabase)
 - **Deployment**: Vercel
 - **Domain Management**: Vercel Domains API + Cloudflare DNS API
-- **Fonts**: Google Fonts (dynamic per-creator loading)
+- **Fonts**: Google Fonts families, self-hosted woff2 in `assets/fonts/` via `next/font/local`
+- **Monitoring**: Vercel Cron → Slack incoming webhook (traffic watchdog); `npm run domain-health`
 
 ## Project Structure
 
@@ -346,6 +347,7 @@ charmlink/
 │   │   ├── analytics/           # Analytics dashboard
 │   │   │   ├── page.tsx         # Analytics page wrapper — owns `period` state
 │   │   │   └── AnalyticsDashboard.tsx  # Charts + stats (controlled by page.tsx via onPeriodChange)
+│   │   ├── incidents/page.tsx   # Hand-entered log of platform bans / restrictions / link blocks
 │   │   ├── experiment/          # Escape-vs-stay split test readout
 │   │   │   ├── page.tsx         # Fetches /api/analytics/experiment
 │   │   │   └── ExperimentDashboard.tsx  # Arm assignment, daily breakdown, escape_fallback rate
@@ -357,11 +359,13 @@ charmlink/
 │   │   │   ├── domains/         # Vercel + Cloudflare domain management (+ status/, heal/)
 │   │   │   ├── avatar/          # Client-direct Vercel Blob upload token minting
 │   │   │   ├── bans/            # GET count / POST flush the honeypot ban list
+│   │   │   ├── incidents/       # CRUD for the incident log (charmlink_incidents)
 │   │   │   ├── themes/          # GET built-in theme presets (no auth)
 │   │   │   └── recent-events/   # GET last 20 analytics events
 │   │   ├── analytics/           # Analytics API (admin-key protected)
 │   │   │   ├── [creator]/route.ts    # Per-creator stats
 │   │   │   └── overview/route.ts     # All-creators summary
+│   │   ├── cron/traffic-alert/route.ts  # Vercel Cron, every 10 min: Slack alert on traffic drop
 │   │   ├── creators/route.ts    # GET list of creator slugs
 │   │   ├── links/[creator]/route.ts  # POST premium links — HMAC token + Origin check + rate limit
 │   │   ├── redirect/[linkId]/route.ts  # Records the click, issues the real 302
@@ -397,14 +401,19 @@ charmlink/
 │   ├── analytics-rollup.ts       # Folds per-site summaries into one row per model
 │   ├── turnstile.ts              # Server-side Turnstile verification
 │   ├── turnstile-admin.ts        # Widget hostname auto-sync to Cloudflare
-│   ├── cloudflare.ts             # Zone provisioning (WAF rules, settings, gray→orange flip)
-│   ├── cloudflare-dns.ts         # CNAME + orange-cloud DNS record management
+│   ├── cloudflare.ts             # Zone provisioning (Rulesets WAF + x-client-asn, settings, gray→orange flip)
+│   ├── cloudflare-dns.ts         # CNAME + orange-cloud DNS record management, bulk DNS status
+│   ├── cf-http.ts                # Cloudflare fetch with 429/Retry-After handling + bounded concurrency
+│   ├── client-ip.ts              # Real client IP: trusts cf-connecting-ip only from Cloudflare ranges
+│   ├── internal-token.ts         # Edge-safe HMAC (Web Crypto) for middleware → internal API calls
+│   ├── slug.ts                   # Slug/domain normalisation + validation for the creators API
+│   ├── traffic-watchdog.ts       # Pure decision logic for the traffic alert (tested by a script)
 │   ├── vercel-domains.ts         # Vercel Domains API client
 │   ├── decoy/
 │   │   ├── themes.ts             # Wholesome decoy theme bundles, slug-deterministic
 │   │   └── cloak.ts              # Scraper bypass renderer for middleware
 │   ├── themes.ts                 # Visual theme presets for real creator pages
-│   ├── fonts.ts                  # Google Fonts dynamic loader
+│   ├── fonts.ts                  # Self-hosted creator fonts (next/font/local → assets/fonts/)
 │   ├── db.ts                     # Database layer — all CRUD + analytics queries
 │   ├── analytics.ts              # Legacy file-based analytics (kept for reference)
 │   ├── types.ts                  # TypeScript interfaces
@@ -414,11 +423,17 @@ charmlink/
 ├── scripts/
 │   ├── migrate.ts, migrate-v2.ts, migrate-v3.ts  # Schema migrations
 │   ├── cf-backfill.ts            # Provision/repair Cloudflare state across all domains
-│   └── cf-heal.ts                # CLI: heal a single stuck domain (or --all)
+│   ├── cf-rules-backfill.ts      # WAF rules + x-client-asn (+ --abp) only, every zone; dry run by default
+│   ├── cf-heal.ts                # CLI: heal a single stuck domain (or --all)
+│   ├── domain-health.ts          # Monitor probe that works from any IP (see Custom Domains)
+│   └── check-*.ts                # Regression checks: npm run check:{event-types,visitor-signals,traffic-watchdog,slug}
 ├── supabase/migrations/           # Raw SQL migrations (creators/links schema lives in
 │                                   #   scripts/migrate.ts; this dir covers what was
 │                                   #   added out-of-band — honeypot_logs, cloak_enabled,
-│                                   #   charmlink_creator_domains + its sync trigger)
+│                                   #   charmlink_creator_domains + its sync trigger,
+│                                   #   charmlink_incidents, show_in_decoy)
+├── assets/fonts/                  # Self-hosted woff2 files for lib/fonts.ts
+├── vercel.json                    # Cron schedule for /api/cron/traffic-alert
 ├── creators.json                  # Sample creator data (used for seeding only)
 ├── docs/                          # See below
 ├── package.json
@@ -427,13 +442,13 @@ charmlink/
 
 ## Database Schema
 
-Three tables, all prefixed with `charmlink_`:
+The three core tables are below, all prefixed with `charmlink_`. Others (`charmlink_creator_domains`, `charmlink_models`, `charmlink_incidents`, `honeypot_logs`, …) are defined in `supabase/migrations/`.
 
 ### `charmlink_creators`
 | Column | Type | Description |
 |--------|------|-------------|
 | `id` | UUID | Primary key |
-| `slug` | VARCHAR(100) | URL slug (unique) — e.g., `holly` |
+| `slug` | VARCHAR(100) | URL slug (unique) — e.g., `holly`. The creators API normalises input (`"Account 2"` → `account-2`) and rejects anything not matching `^[a-z0-9][a-z0-9_-]{0,63}$` or a reserved path (`admin`, `api`, `r`, …) — see `lib/slug.ts`. A slug with a space or capital letters could not be looked up, so its domain served a 404 |
 | `name` | VARCHAR(255) | Display name |
 | `tagline` | TEXT | Short bio shown on page |
 | `avatar_url` | TEXT | Avatar image URL |
@@ -543,20 +558,24 @@ npm install
 
 Create `.env.local` for local development:
 
-```env
-# Required
-DATABASE_URL=postgresql://user:password@host:5432/database
-
-# Admin dashboard access
-CHARMLINK_ADMIN_KEY=your-secret-admin-key
-
-# Custom domain management (optional)
-VERCEL_API_TOKEN=your-vercel-api-token
-VERCEL_PROJECT_ID=your-vercel-project-id
-
-# Cloudflare DNS automation (optional — auto-creates DNS records when adding domains)
-CLOUDFLARE_API_TOKEN=your-cloudflare-api-token
+```bash
+cp .env.local.example .env.local
 ```
+
+`.env.local.example` is the authoritative list, with a comment on each variable. In short:
+
+| Variable | Needed for |
+|---|---|
+| `DATABASE_URL` | **Required.** Supabase transaction pooler, port `6543` |
+| `CHARMLINK_ADMIN_KEY` | **Required.** Admin dashboard + every `/api/admin/*` and `/api/analytics/*` route |
+| `CHARMLINK_LINK_TOKEN_SECRET` | **Required in production** (the app refuses to start without it) |
+| `KV_REST_API_URL`, `KV_REST_API_TOKEN` | Rate limiting, honeypot bans, watchdog state |
+| `BLOB_READ_WRITE_TOKEN` | Avatar uploads |
+| `VERCEL_API_TOKEN`, `VERCEL_PROJECT_ID`, `VERCEL_TEAM_ID` | Custom-domain management |
+| `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | Cloudflare provisioning + Turnstile widget sync |
+| `TURNSTILE_SECRET_KEY`, `NEXT_PUBLIC_TURNSTILE_SITE_KEY` | Turnstile escalation |
+| `CRON_SECRET`, `SLACK_ALERT_WEBHOOK_URL` | Traffic watchdog cron + its Slack alerts |
+| `CHARMLINK_ENABLE_BFM` | Leave unset (Bot Fight Mode off) |
 
 > **⚠️ Note**: If your database password contains special characters (like `#`, `@`, `?`), URL-encode them in the connection string. For example, `#` becomes `%23`.
 
@@ -589,12 +608,24 @@ Visit:
 ### 5. Deploy to Vercel
 
 1. Import the repo on [vercel.com/new](https://vercel.com/new)
-2. Set environment variables in Vercel project settings:
-   - `DATABASE_URL`
-   - `CHARMLINK_ADMIN_KEY`
-   - `VERCEL_API_TOKEN` (for domain management)
-   - `VERCEL_PROJECT_ID` (for domain management)
+2. Set the environment variables above in Vercel project settings (Production + Preview)
 3. Deploy
+
+**Changing production.** `main` is protected by a GitHub ruleset: changes land through a pull
+request, and the Vercel deployment check must pass before merging. Every merge to `main`
+deploys to production. If a deploy breaks the sites, use Vercel's **Instant Rollback** to the
+previous production deployment first, then fix forward. Before opening a PR, run:
+
+```bash
+npm run typecheck && npm run lint
+npm run check:visitor-signals && npm run check:traffic-watchdog && npm run check:slug && npm run check:event-types
+```
+
+`middleware.ts` runs on the **edge runtime**, which has no Node `crypto` module. Anything it
+imports must use Web Crypto (`crypto.subtle`), as `lib/internal-token.ts` does. A Node `crypto`
+import there made every creator domain serve the bare app root on 2026-10-06. The build passed
+and the deploy went out, so test a middleware change with `next build && next start` and a
+request to a custom-domain host before merging.
 
 ## Admin Dashboard
 
@@ -637,6 +668,13 @@ Access at `/admin` with your `CHARMLINK_ADMIN_KEY`.
 - **🩹 Heal button** — appears on broken rows; re-runs the `cf-heal` flow (unproxy → wait for Vercel cert → re-proxy) then re-probes server-side
 - **Copy / Open buttons** — copy a domain to clipboard or open the live page in a new tab
 - View verification status (Verified / Pending) and DNS instructions
+
+### Incidents (`/admin/incidents`)
+- One row per platform enforcement event (account banned or restricted, link blocked or warned,
+  content removed), entered by hand: date, platform, creator, domain, account handle, what the
+  platform said, **what changed just before**, and the resolution
+- Stored in `charmlink_incidents` (RLS on, accessed only through the app's server connection)
+- The point is to be able to answer "what actually precedes a ban?" from data rather than theory
 
 ### Experiment (`/admin/experiment`)
 - Readout for the escape-vs-stay split test (`lib/escape-experiment.ts`) — is
@@ -684,6 +722,36 @@ can reach the origin, then **flips it to orange-cloud** once the cert verifies. 
 ### Scaling
 
 One Vercel deployment handles all domains. There's no per-domain cost from Vercel. You only pay for the domains themselves ($8-12/year each from a registrar).
+
+### Monitoring domain health
+
+```bash
+npm run domain-health                 # every active creator domain
+npm run domain-health -- a.com b.com  # just these
+npm run domain-health -- --json       # for bots
+```
+
+Probes `/.well-known/acme-challenge/probe` on each domain. **Don't monitor `/` from a server:**
+every zone challenges datacenter networks, so a server sees `403` on every homepage while real
+visitors are served normally. Details and the result table:
+[docs/NEW-DOMAIN-TROUBLESHOOTING.md](./docs/NEW-DOMAIN-TROUBLESHOOTING.md#before-healing-is-the-domain-actually-broken).
+
+### Traffic watchdog (Slack alerts)
+
+`/api/cron/traffic-alert` runs every 10 minutes (`vercel.json`). It compares the last 30 minutes
+of visits and premium clicks against the same window one and two weeks earlier, and posts to
+`SLACK_ALERT_WEBHOOK_URL` when visits drop below 30% of normal, or when premium clicks do while
+visits look normal (pages load but links are broken). Quiet hours with too little baseline are
+skipped. While down it repeats at most hourly, and it posts an all-clear when traffic is back
+above 60%. The decision logic is `lib/traffic-watchdog.ts` (`npm run check:traffic-watchdog`).
+
+### Domains not on Cloudflare
+
+As of 2026-12-02, `gyozagirl.com`, `morefromhoney.com`, `moreofbella.com` and
+`seemorekawaii.com` still use GoDaddy nameservers (`*.domaincontrol.com`) and point straight
+at Vercel. They serve, but they get none of the Cloudflare setup and neither `cf-heal` nor the
+backfills can reach them. The fix is a nameserver change at GoDaddy (add the zone in Cloudflare
+first), then a `cf-backfill` run.
 
 ### Troubleshooting a stuck new domain
 
@@ -752,6 +820,12 @@ Tested architecture supports 100+ creators with custom domains from a single dep
 | `GET` | `/api/resolve-creator-meta?slug=x\|domain=x` | Internal: creator existence + `cloak_enabled` lookup (used by middleware's decoy bypass) |
 | `GET` | `/api/honeypot` | Honeypot for bot detection (logs visits) |
 
+### Cron Routes (requires `Authorization: Bearer <CRON_SECRET>`, sent by Vercel Cron)
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/api/cron/traffic-alert` | Traffic watchdog: compares the last 30 min with the previous two weeks and alerts Slack on a drop. Returns `503` if `CRON_SECRET` is unset |
+
 ### Analytics Routes (requires `Authorization: Bearer <CHARMLINK_ADMIN_KEY>`)
 
 | Method | Path | Query Params | Description |
@@ -781,6 +855,10 @@ Tested architecture supports 100+ creators with custom domains from a single dep
 | `GET` | `/api/admin/recent-events` | Last 20 analytics events |
 | `GET` | `/api/admin/themes` | List built-in theme presets (no auth — static data only) |
 | `GET` | `/api/admin/bans` | Count IPs currently on the honeypot ban list (read-only) |
+| `GET` | `/api/admin/incidents` | List incident-log entries |
+| `POST` | `/api/admin/incidents` | Add an incident |
+| `PATCH` | `/api/admin/incidents` | Mark an incident resolved (`{ "id": "…", "resolution": "…" }`) |
+| `DELETE` | `/api/admin/incidents` | Delete an incident (`{ "id": "…" }`) |
 | `POST` | `/api/admin/bans` | Delete every honeypot ban, immediately un-blocking everyone (also available as a button on `/admin/dashboard`) |
 
 ## Security Considerations

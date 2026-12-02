@@ -8,11 +8,12 @@ data-harvesting bots that were previously able to bypass per-creator link protec
 | Area | Change | Reason |
 |---|---|---|
 | CF DNS | CNAME → `cname.vercel-dns.com`, **proxied=true** (orange cloud) | Routes traffic through CF WAF/CDN before it hits Vercel origin |
-| CF WAF | Up to 6 custom rules (empty UA, Meta ASN, bad-UA list, datacenter ASNs, CF bot flag, Tor) via legacy `/firewall/rules` API. **The Free plan caps a zone at 5**, so zones differ: some carry 5, and the ACME exemption below had to be added as expression narrowing rather than a 6th rule on 11 zones | Blocks/challenges low-quality traffic at the edge — Free-plan compatible |
-| CF Bot Fight Mode | **OFF** unless `CHARMLINK_ENABLE_BFM=1` (see `lib/cloudflare.ts:994`). Free-tier BFM challenges real Chrome users. Measured `fight_mode: false, enable_js: true` on hannazuki.com, 2026-09-22 | Disabled deliberately; `enable_js` stays on because CF requires it alongside `fight_mode` when BFM *is* enabled |
+| CF WAF | 5 custom rules (`WAF_RULES` in `lib/cloudflare.ts`) written to the zone's `http_request_firewall_custom` entrypoint via the **Rulesets API**. The ACME bypass is rule 1. The legacy `/firewall/rules` API was shut down by Cloudflare in Oct 2026 (error 10020) — see [How WAF Rules Are Applied](#how-waf-rules-are-applied-idempotency). **The Free plan caps a zone at 5 custom rules** | Blocks/challenges low-quality traffic at the edge — Free-plan compatible |
+| CF request header | `charmlink:inject-asn` rule in the `http_request_late_transform` phase sets `x-client-asn: ip.src.asnum` on every request (`applyAsnTransform`) | Vercel does not emit a client-ASN header; this is how the app learns the visitor's network |
+| CF Bot Fight Mode | **OFF** unless `CHARMLINK_ENABLE_BFM=1`. Free-tier BFM challenges real Chrome users. `enableAdvancedBotProtection` sends `fight_mode` explicitly on every provision/backfill, so a zone that had it switched on is switched back off | Disabled deliberately. Until 2026-10-07 the ABP step sent `fight_mode: true` unconditionally, which re-enabled BFM on every provision/Heal |
 | CF Advanced Bot Protection | `ai_bots_protection: "block"` + `content_bots_protection: "block"` | Blocks GPTBot/ClaudeBot/Bytespider and content scrapers (Free plan) |
 | Turnstile escalation | `/api/links/[creator]` returns `turnstile_required` when bot confidence is low | Gives benefit-of-doubt to suspicious-but-unconfirmed visitors rather than blocking them |
-| Origin lock | `proxy.ts` returns 403 for creator slug paths on `*.vercel.app` | Forces real traffic through CF-proxied custom domain |
+| Origin lock | `middleware.ts` returns 403 for creator slug paths on `*.vercel.app` (enforced). Custom-domain requests that did not arrive from a Cloudflare IP are logged as `[origin-lock] shadow` but still served | Forces real traffic through CF-proxied custom domain. The custom-domain lock stays in shadow until the logs show no real traffic reaching the origin directly |
 
 ---
 
@@ -22,7 +23,9 @@ Set these in **Vercel → Settings → Environment Variables** (production + pre
 
 | Variable | Required | Description |
 |---|---|---|
-| `CLOUDFLARE_API_TOKEN` | Optional* | CF token with Zone:DNS:Edit + Zone:Settings:Edit + Zone:Firewall Services:Edit on all CharmLink zones. If unset, CF provisioning is skipped silently. |
+| `CLOUDFLARE_API_TOKEN` | Optional* | Account-owned CF token (`cfat_…`) with the permissions below on all CharmLink zones. If unset, CF provisioning is skipped silently. |
+| `CLOUDFLARE_ACCOUNT_ID` | Optional* | Needed for Turnstile widget sync and to verify an account-owned token. |
+| `CHARMLINK_ENABLE_BFM` | No | `1` turns Bot Fight Mode on for provisioned zones. **Leave unset.** |
 | `TURNSTILE_SECRET_KEY` | Optional* | Server-side Turnstile verification secret. Get from CF Dashboard → Turnstile. If unset, Turnstile gate is skipped safely. |
 | `NEXT_PUBLIC_TURNSTILE_SITE_KEY` | Optional* | Public site key for the frontend Turnstile widget. If unset, Turnstile gate is skipped. |
 
@@ -31,17 +34,27 @@ isn't shown. Set both Turnstile keys together or neither.
 
 ### Cloudflare API Token Permissions
 
-Create a token at <https://dash.cloudflare.com/profile/api-tokens> with these zone-level permissions for every CharmLink zone:
+The production token is an **account-owned** token (prefix `cfat_`), created under
+CF Dashboard → Manage Account → Account API Tokens. It needs these permissions on every
+CharmLink zone:
 
 | Permission | Why |
 |---|---|
 | Zone:DNS:Edit | Manage proxied CNAME records |
 | Zone:Settings:Edit | Apply SSL/HTTPS/TLS standard settings |
-| Zone:Firewall Services:Edit | Create legacy `/firewall/rules` + `/filters` (WAF custom rules) |
-| Zone:Bot Management:Edit | Toggle Bot Fight Mode + AI/content bot protections |
+| Zone:Zone WAF:Edit | Write the custom-rules entrypoint (`http_request_firewall_custom`) |
+| Zone:Transform Rules:Edit | Write the `x-client-asn` rule (`http_request_late_transform`) |
+| Zone:Bot Management:Edit | Set Bot Fight Mode off + AI/content bot protections |
 | Zone:Zone:Read | Look up zones by domain name |
+| Account:Turnstile:Edit | Sync the widget's hostname allow-list |
 
-The newer **Zone:Rulesets:Edit** scope is _not_ needed and not granted on Free plan: see Free-Tier Limitations below.
+**Verifying the token.** An account-owned token reports `Invalid API Token` at
+`/user/tokens/verify` even when it works. Verify it at the account endpoint instead:
+
+```bash
+curl -s "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/tokens/verify" \
+  -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN"   # expect "status": "active"
+```
 
 ---
 
@@ -75,8 +88,8 @@ The endpoint:
    - Finds the CF zone for the domain
    - Creates a **gray-cloud** (DNS-only) CNAME → `cname.vercel-dns.com` initially
    - Applies standard security settings (SSL strict, HTTPS-always, TLS 1.2+, etc.)
-   - Enables Bot Fight Mode and advanced bot protections
-   - Applies 6 WAF custom rules (tagged `charmlink:`)
+   - Sets AI/content bot protection (and Bot Fight Mode **off**, unless `CHARMLINK_ENABLE_BFM=1`)
+   - Applies the 5 WAF custom rules (tagged `charmlink:`) and the `x-client-asn` request header
    - **Waits up to 180s** for Vercel to verify the domain and issue the TLS cert
    - Once verified, **flips the CNAME to orange-cloud** (proxied=true)
 
@@ -87,13 +100,14 @@ What actually gets applied per zone (in order):
 1. `findZone` — zone lookup by domain.
 2. `ensureProxiedDnsRecord` — gray-cloud (DNS-only) CNAME → `cname.vercel-dns.com` initially (replaces conflicting A/AAAA/CNAME records). If an orange-cloud CNAME already exists (re-provision), it is left unchanged.
 3. `applyStandardSettings` — SSL=strict, always_use_https, min_tls=1.2, opportunistic_encryption, browser_check, security_level=medium, automatic_https_rewrites.
-4. `enableBotFightMode` — `{ fight_mode: true, enable_js: true }` (both required together by CF).
-5. `enableAdvancedBotProtection` — `{ ai_bots_protection: "block", content_bots_protection: "block" }` (Crawler protection is intentionally **NOT** enabled — would block Google indexing.)
-6. `applyWafRules` — 6 charmlink-tagged rules via legacy `/firewall/rules` + `/filters`.
-7. `waitForVercelCert` — polls `GET /v10/projects/$projectId/domains/$domain` every 5s up to 180s until `verified === true` and no ACME challenges are pending. Gray-cloud lets the ACME HTTP-01 challenge reach Vercel unproxied.
-8. `flipToProxied` — PATCHes the CNAME record to `proxied=true` (orange-cloud) once the cert is confirmed. If step 7 times out, this step is skipped and the CNAME is left gray-cloud (see Troubleshooting below).
+4. `enableBotFightMode` — runs **only** when `CHARMLINK_ENABLE_BFM=1`; sends `{ fight_mode: true, enable_js: true }` (both required together by CF).
+5. `enableAdvancedBotProtection` — `{ fight_mode: <CHARMLINK_ENABLE_BFM === "1">, ai_bots_protection: "block", content_bots_protection: "block" }`. Crawler protection is intentionally **NOT** enabled (it would block Google indexing).
+6. `applyWafRules` — the 5 `WAF_RULES` via the Rulesets API, only if the zone has no `charmlink:` custom rule yet.
+7. `applyAsnTransform` — adds `charmlink:inject-asn` to the late-transform phase if missing.
+8. `waitForVercelCert` — polls `GET /v10/projects/$projectId/domains/$domain` every 5s up to 180s until `verified === true` and no ACME challenges are pending. Gray-cloud lets the ACME HTTP-01 challenge reach Vercel unproxied.
+9. `flipToProxied` — PATCHes the CNAME record to `proxied=true` (orange-cloud) once the cert is confirmed. If step 8 times out, this step is skipped and the CNAME is left gray-cloud (see Troubleshooting below).
 
-Transform Rules (response header rewriting) are intentionally not applied; see the Free-Tier Limitations section.
+Response-header Transform Rules are not applied; see Orange-Cloud + Vercel Headers below.
 
 #### Why gray-cloud first?
 
@@ -125,8 +139,8 @@ Run this once after deploying Phase 3 to provision all existing custom domains:
 
 > **Prerequisite the backfill cannot satisfy itself:** the domain must already
 > be delegated to Cloudflare. Provisioning manages a *zone*, and a zone only
-> exists for a domain whose nameservers point at Cloudflare. As of 2026-09-18,
-> 4 of 76 live domains (`gyozagirl.com`, `morefromhoney.com`, `moreofbella.com`,
+> exists for a domain whose nameservers point at Cloudflare. As of 2026-09-18
+> (re-checked 2026-12-02, unchanged), 4 live domains (`gyozagirl.com`, `morefromhoney.com`, `moreofbella.com`,
 > `seemorekawaii.com`) still answer from `*.domaincontrol.com` — GoDaddy —
 > straight to Vercel's `76.76.21.21`. They serve fine and carry ~1,957 premium
 > clicks a week, but they get no WAF, no bot rules and no edge cloaking, and
@@ -150,7 +164,18 @@ npm run cf-backfill -- --dry-run
 npm run cf-backfill
 ```
 
-Output:
+To bring **only** the WAF rules, the `x-client-asn` header and (with `--abp`) bot
+protection up to the current baseline across every live zone, without touching DNS or
+certificates, use `scripts/cf-rules-backfill.ts`. It is a dry run unless `--apply` is passed,
+and pages through every zone the token can see:
+
+```bash
+CLOUDFLARE_API_TOKEN=… npx tsx scripts/cf-rules-backfill.ts                  # dry run
+CLOUDFLARE_API_TOKEN=… npx tsx scripts/cf-rules-backfill.ts --apply --only=a.com,b.com
+CLOUDFLARE_API_TOKEN=… npx tsx scripts/cf-rules-backfill.ts --apply --abp
+```
+
+`cf-backfill` output:
 - `✅ ok` — all critical steps succeeded for this domain
 - `⚠️ zoneNotFound` — zone not in CF account (see above for fix)
 - `❌ error` — CF API error (check CF token permissions, check CF zone status)
@@ -193,17 +218,17 @@ and the CNAME is left gray-cloud. Fix options:
 
 Vercel injects infrastructure headers (`server`, `x-vercel-cache`, `x-vercel-id`,
 `x-vercel-execution-region`, `x-nextjs-cache`, `x-nextjs-prerender`, `x-matched-path`) at the
-origin layer. Stripping them requires CF **Transform Rules**, which are written via the
-Rulesets engine (`PUT /zones/{id}/rulesets/phases/.../entrypoint`). Free-plan API tokens cannot
-write to that endpoint — CF returns `request is not authorized` regardless of declared scopes.
+origin layer, and they reach the client. Removing them would take a CF response-header
+Transform Rule (`http_response_headers_transform` phase).
 
-This means the listed Vercel/Next.js headers will leak through to the client. This is a
-**known and accepted Free-tier limitation**. Mitigations if you need the headers gone:
+> **Correction (2026-10-07):** this section used to say Free-plan tokens cannot write to the
+> Rulesets engine. That is wrong: the WAF rules and the `x-client-asn` header are both written
+> through it with the production token. No response-header rule is applied today simply
+> because none has been written, not because the plan forbids it. The old comment in
+> `lib/cloudflare.ts` ("Transform rules — REMOVED") still carries the stale claim.
 
-- Upgrade affected zones to CF Pro (~$20/mo) and re-introduce `applyTransformRules()`.
-- Add a CF Worker route on the zone that strips the headers (paid Worker plan typically required).
-- Note: stripping headers via `next.config.headers` or `proxy.ts` does **not** work — Vercel
-  re-adds them after middleware runs.
+Stripping these headers via `next.config.headers` or `middleware.ts` does **not** work — Vercel
+re-adds them after middleware runs.
 
 To confirm what's leaking on a given creator domain:
 
@@ -220,9 +245,10 @@ Free and have substitutes (or are accepted limitations):
 
 | Feature | Free Limitation | Substitute / Status |
 |---|---|---|
-| Rulesets engine writes (Custom Rules + Transform Rules) | Free-plan API tokens get `request is not authorized` regardless of scope | WAF rules use the legacy `/firewall/rules` + `/filters` API. Transform Rules are skipped — Vercel headers leak (accepted limitation). |
-| `cf.bot_management.ja3_hash` | Enterprise only | CF built-in bot heuristics (`cf.client.bot`) + Bot Fight Mode + Advanced Bot Protection (AI + content bot blocking) |
-| Advanced Bot Score | Enterprise only | UA pattern matching + datacenter ASN list + Bot Fight Mode + AI/content bot protection |
+| Custom rules | 5 per zone on Free | `WAF_RULES` is exactly 5, ACME bypass included. Adding a rule means removing or merging one |
+| Legacy `/firewall/rules` API | Shut down by Cloudflare (Oct 2026, error 10020) | All rule writes go through the Rulesets API |
+| `cf.bot_management.ja3_hash` | Enterprise only | UA pattern matching + datacenter ASN list + Advanced Bot Protection (AI + content bot blocking) |
+| Advanced Bot Score | Enterprise only | Same as above. Bot Fight Mode is available on Free but stays off (it challenges real Chrome) |
 | Rate Limiting (advanced) | Paid | Server-side KV rate limiter in `lib/rate-limit.ts` |
 
 ---
@@ -251,7 +277,13 @@ This removes the CNAME record but leaves WAF rules and zone settings intact (zon
 ## Vercel Trusted IPs / Origin Protection Note
 
 Vercel Pro plan does not include Trusted IPs (Enterprise feature). Origin protection is therefore
-enforced by `proxy.ts` rejecting `*.vercel.app` for creator slug paths (HTTP 403). 
+enforced by `middleware.ts` rejecting `*.vercel.app` for creator slug paths (HTTP 403).
+
+For custom domains, `lib/client-ip.ts` decides whether a request came through Cloudflare: it
+trusts `cf-connecting-ip` only when the connecting peer is inside Cloudflare's published IP
+ranges (hardcoded in that file, so refresh them if Cloudflare changes its list). A request
+that did not come through Cloudflare is currently **logged, not blocked** (`[origin-lock] shadow`
+in Vercel logs).
 
 Hostname-shopping attackers can still hit `charmlink.vercel.app/admin` etc. — the admin route is
 `CHARMLINK_ADMIN_KEY`-gated, so this is acceptable.
@@ -264,32 +296,26 @@ a known limitation of the current plan tier.
 
 ## How WAF Rules Are Applied (Idempotency)
 
-All WAF rules are prefixed with `charmlink:` in their `description` field. The rules live in CF
-Dashboard → the zone → **Security → WAF → Tools → Firewall rules** (legacy view).
+All WAF rules are prefixed with `charmlink:` in their `description` field. They live in CF
+Dashboard → the zone → **Security → WAF → Custom rules**. The source of truth for their content
+is `WAF_RULES` in `lib/cloudflare.ts`; this doc deliberately does not copy the list, because the
+copy here went stale twice.
 
-On each `provisionZone()` call or admin POST:
+On each `provisionZone()` call, admin POST or `cf-rules-backfill --apply`:
 
-1. `GET /zones/{id}/firewall/rules?per_page=100`
-2. Build a description→rule index from the response.
-3. For each desired rule:
-   - If a rule with the matching description already exists, **skip** (no-op).
-   - Otherwise: `POST /filters` (with the expression), then `POST /firewall/rules` (referencing
-     the new filter id and the desired action).
+1. `GET /zones/{id}/rulesets/phases/http_request_firewall_custom/entrypoint`
+2. If **any** rule on the zone already has a `charmlink:` description, stop. An existing zone's
+   policy is never changed as a side effect of provisioning.
+3. Otherwise `PUT` the entrypoint with `WAF_RULES` first, followed by every rule already on the
+   zone (non-charmlink rules are preserved).
 
-This means re-running is always safe — duplicates are never created. The current rule set:
+The ACME bypass (`charmlink:acme-http01-bypass`) must stay rule 1. Custom rules evaluate in
+order, and a challenge on `/.well-known/acme-challenge/` silently stops certificate renewal
+(see below). The `x-client-asn` transform rule is applied the same way in the
+`http_request_late_transform` phase, keyed on `charmlink:inject-asn`.
 
-| description | expression | action |
-|---|---|---|
-| `charmlink:block-empty-ua` | `(http.user_agent eq "")` | `block` |
-| `charmlink:block-meta-asn` | `(ip.geoip.asnum eq 32934)` | `managed_challenge` |
-| `charmlink:block-bad-uas` | UA-contains list (facebookexternalhit, Twitterbot, Slackbot, TelegramBot, WhatsApp, LinkedInBot, Discordbot) | `block` |
-| `charmlink:challenge-datacenter-asns` | `(ip.geoip.asnum in {16509 14618 396982 32934 13335 14061 8075 15169})` | `managed_challenge` |
-| `charmlink:challenge-cf-bot` | `(cf.client.bot)` | `managed_challenge` |
-| `charmlink:block-tor` | `(ip.geoip.country eq "T1")` | `block` |
-
-Note: ASN 32934 (Meta) is intentionally referenced in two rules — the `block-bad-uas` rule blocks
-Meta scrapers via UA, and `block-meta-asn` challenges any other Meta-originated request as
-defense-in-depth.
+Zones provisioned before 2026-10-07 may still carry an older rule layout (up to six rules,
+including `block-bad-uas` and `challenge-cf-bot`). `cf-rules-backfill` leaves those alone by design.
 
 ### These rules also challenge machines we WANT to reach us
 
@@ -352,10 +378,11 @@ If paid traffic is ever restarted, check Ads Manager for a disapproval first.
 
 ### Rotating rule content
 
-Because idempotency is keyed on `description`, changing a rule's expression or action without
-changing its description will be **silently skipped** on the next run. To roll out a new version
-of a rule, change its description (e.g. add `-v2`) so the new rule is created — then delete the
-old one in the CF dashboard.
+Because a zone with any `charmlink:` rule is skipped entirely, editing `WAF_RULES` changes
+**only zones provisioned afterwards**. To roll a change out to existing zones, update them on
+purpose: edit the rule in the CF dashboard (or via the Rulesets API) zone by zone, or remove the
+zone's `charmlink:` rules and re-run `cf-rules-backfill --apply --only=<domain>`. Check
+`npm run domain-health` afterwards, since a rule ordered ahead of the ACME bypass breaks renewal.
 
 ---
 
@@ -451,6 +478,12 @@ PUT  /accounts/{acct}/challenges/widgets/{sitekey}
 The `PUT` is a **full-document replace** — `addHostnameToWidget` and `removeHostnameFromWidget`
 fetch the widget first, mutate the `domains` array, then PUT the full body back. Idempotent
 guards short-circuit when the hostname is already present / already absent.
+
+> **Known limit:** a Free-plan Turnstile widget accepts at most **10 hostnames**, and the
+> production widget is full. Adding an 11th fails, gets logged, and does not fail the admin
+> request. New domains are therefore not on the allow-list, so the Turnstile challenge will not
+> render on them if escalation ever fires there. Fixing that means a second widget (a site key
+> chosen per domain) or a paid Turnstile plan.
 
 **Wired into:**
 
