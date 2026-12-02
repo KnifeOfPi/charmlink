@@ -11,6 +11,8 @@ import { getCreatorMeta } from "./lib/decoy/cloak";
 // ── Custom domain cache (edge-compatible, in-process) ────────────────────────
 interface DomainCacheEntry {
   slug: string | null;
+  /** Paths this domain may legally carry: the live slug plus retired ones. */
+  tokens: string[];
   expiresAt: number;
 }
 
@@ -21,11 +23,11 @@ const ERROR_CACHE_TTL_MS = 30 * 1000; // 30 seconds — don't cache failures lon
 async function resolveCustomDomain(
   hostname: string,
   request: NextRequest
-): Promise<string | null> {
+): Promise<{ slug: string | null; tokens: string[] }> {
   const now = Date.now();
   const cached = domainCache.get(hostname);
   if (cached && cached.expiresAt > now) {
-    return cached.slug;
+    return { slug: cached.slug, tokens: cached.tokens };
   }
 
   try {
@@ -57,12 +59,13 @@ async function resolveCustomDomain(
     });
 
     if (res.ok) {
-      const data = (await res.json()) as { slug: string | null };
+      const data = (await res.json()) as { slug: string | null; tokens?: string[] };
       // A successful lookup — hit or confirmed miss — is cached 5 min.
       // Only resolver failures (below) get the short TTL, so a transient DB
       // blip can't serve the generic app root (brand leak) for 5 minutes.
-      domainCache.set(hostname, { slug: data.slug, expiresAt: now + CACHE_TTL_MS });
-      return data.slug;
+      const tokens = Array.isArray(data.tokens) ? data.tokens : [];
+      domainCache.set(hostname, { slug: data.slug, tokens, expiresAt: now + CACHE_TTL_MS });
+      return { slug: data.slug, tokens };
     }
   } catch {
     // Silently fail — fall through to normal routing
@@ -70,8 +73,8 @@ async function resolveCustomDomain(
 
   // Cache failures with a short TTL so we don't hammer the DB on every
   // request during an outage, but recover quickly when it comes back.
-  domainCache.set(hostname, { slug: null, expiresAt: now + ERROR_CACHE_TTL_MS });
-  return null;
+  domainCache.set(hostname, { slug: null, tokens: [], expiresAt: now + ERROR_CACHE_TTL_MS });
+  return { slug: null, tokens: [] };
 }
 
 // ── Known app hostnames (don't treat as custom domains) ──────────────────────
@@ -210,6 +213,21 @@ function extractDecoyCandidateSlug(
   return slug;
 }
 
+/** The plain-HTML 404 every unknown path on a creator domain gets. */
+function plainNotFound() {
+  return buildDecoyResponse(
+    {
+      slug: "not-found",
+      name: "Page Not Found",
+      tagline: "This page does not exist.",
+      avatarUrl: "data:,",
+      theme: { bgColor: "#1a1a2e", accentColor: "#888", textColor: "#ccc" },
+      links: [],
+    },
+    404
+  );
+}
+
 export async function middleware(request: NextRequest) {
   const host = request.headers.get("host") ?? "";
   const hostname = host.split(":")[0]; // strip port
@@ -247,15 +265,13 @@ export async function middleware(request: NextRequest) {
 
   // ── Unknown path on a creator domain → plain-HTML decoy 404 ───────────────
   // Before bot detection and DB lookups: nothing legitimate lives here.
-  if (!isAppHost(hostname) && !isCustomDomainPath(pathname)) {
-    return buildDecoyResponse({
-      slug: hostname,
-      name: "Page Not Found",
-      tagline: "This page does not exist.",
-      avatarUrl: "data:,",
-      theme: { bgColor: "#1a1a2e", accentColor: "#888", textColor: "#ccc" },
-      links: [],
-    }, 404);
+  // A single path segment is allowed through, because it may be a rotated slug
+  // — but it is only accepted after the domain's own token list is checked
+  // below. Anything else is still an immediate decoy 404.
+  const pathSegments = pathname.split("/").filter(Boolean);
+  const singleSegment = pathSegments.length === 1 ? pathSegments[0].toLowerCase() : null;
+  if (!isAppHost(hostname) && !isCustomDomainPath(pathname) && !singleSegment) {
+    return plainNotFound();
   }
 
   // ── Bot detection ──────────────────────────────────────────────────────────
@@ -280,10 +296,22 @@ export async function middleware(request: NextRequest) {
   requestHeaders.set("x-bot-confidence", confidence);
 
   // ── Custom domain resolution (needed for both decoy + normal routing) ─────
+  // Resolved for every path on a creator domain, not just the root: a rotated
+  // slug arrives as /<token> and can only be judged against this domain's own
+  // token list.
   let customDomainSlug: string | null = null;
+  let customDomainTokens: string[] = [];
+  let customDomainToken: string | null = null;
   if (!isAppHost(hostname) && !isApiRoute) {
-    if (pathname === "/" || pathname === "") {
-      customDomainSlug = await resolveCustomDomain(hostname, request);
+    const resolved = await resolveCustomDomain(hostname, request);
+    customDomainSlug = resolved.slug;
+    customDomainTokens = resolved.tokens;
+
+    if (singleSegment) {
+      customDomainToken = customDomainTokens.includes(singleSegment) ? singleSegment : null;
+      // A path that isn't this creator's current or retired slug is exactly
+      // what this 404 exists for — including another creator's slug.
+      if (!customDomainToken) return plainNotFound();
     }
   }
 
@@ -294,7 +322,9 @@ export async function middleware(request: NextRequest) {
   if (shouldCloak) {
     const candidateSlug = extractDecoyCandidateSlug(
       hostname,
-      pathname,
+      // A rotated path is treated as the domain root: the decoy has to mirror
+      // the creator's live page, and a retired token has no page of its own.
+      customDomainToken ? "/" : pathname,
       customDomainSlug
     );
     if (candidateSlug) {
@@ -324,9 +354,11 @@ export async function middleware(request: NextRequest) {
 
   // ── Custom domain routing ──────────────────────────────────────────────────
   if (!isAppHost(hostname) && !isApiRoute) {
-    if (pathname === "/" || pathname === "") {
+    if (pathname === "/" || pathname === "" || customDomainToken) {
       if (customDomainSlug) {
         const url = request.nextUrl.clone();
+        // Rewrite, not redirect: the bio URL the VA pasted has to stay in the
+        // address bar, and a retired token has to keep working after rotation.
         url.pathname = `/${customDomainSlug}`;
         // Pass custom domain via request headers only
         requestHeaders.set("x-custom-domain", hostname);

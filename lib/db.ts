@@ -96,6 +96,14 @@ export interface DBCreator {
    * §7.14, the flag existed only in a migration file until 2026-09-01.
    */
   cloak_enabled: boolean;
+  /**
+   * Daily slug rotation for shared-domain links. Off by default: it only does
+   * anything for a site whose public entry is /<slug> on the app domain, not
+   * for one on a custom domain (middleware resolves those by domain).
+   * See supabase/migrations/20261124000000_slug_rotation.sql.
+   */
+  slug_rotation_enabled: boolean;
+  slug_rotation_last_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -525,6 +533,7 @@ export async function updateCreator(input: UpdateCreatorInput): Promise<DBCreato
     "avatar_border_style", "avatar_border_color_1", "avatar_border_color_2", "avatar_border_color_3",
     "is_verified", "font", "location_pill_color",
     "autoredirect_link_id", "cloak_enabled",
+    "slug_rotation_enabled",
     // Reassigns the site to a different person, or to none. Without this there
     // was no path at all — model_id was set once by the 365ae8c backfill and
     // never again, so every site created since has been orphaned and invisible.
@@ -550,6 +559,148 @@ export async function updateCreator(input: UpdateCreatorInput): Promise<DBCreato
   const rows = await query<DBCreator>(
     `UPDATE charmlink_creators SET ${setClauses.join(", ")} WHERE id = $${idx} RETURNING *`,
     values
+  );
+  return rows[0] ?? null;
+}
+
+// ── Slug rotation ───────────────────────────────────────────────────────────
+// Daily rotation for shared-domain links. db.ts stays the only place that
+// talks SQL; the generator and the scheduler live elsewhere.
+
+export interface RotatingCreator {
+  id: string;
+  slug: string;
+  name: string;
+  custom_domain: string | null;
+  model_id: string | null;
+  /** The person's name when the site is attached to a model, else the site name. */
+  base_name: string;
+}
+
+/** Creators with rotation switched on, with the name the slug should be built from. */
+export async function getRotatingCreators(): Promise<RotatingCreator[]> {
+  return query<RotatingCreator>(
+    `SELECT c.id, c.slug, c.name, c.custom_domain, c.model_id,
+            COALESCE(m.name, c.name) AS base_name
+       FROM charmlink_creators c
+       LEFT JOIN charmlink_models m ON m.id = c.model_id
+      WHERE c.slug_rotation_enabled = true
+      ORDER BY c.created_at`
+  );
+}
+
+/**
+ * Every slug that must not be handed out again: live slugs plus retired ones.
+ * Retired slugs still resolve via the old-link redirect, so reusing one would
+ * point yesterday's bookmarks at the wrong page.
+ */
+export async function getReservedSlugs(): Promise<string[]> {
+  const rows = await query<{ slug: string }>(
+    `SELECT slug FROM charmlink_creators
+     UNION
+     SELECT slug FROM charmlink_slug_history`
+  );
+  return rows.map((r) => r.slug);
+}
+
+/**
+ * Move a creator to a new slug and retire the old one in the same statement.
+ *
+ * Deliberately one statement: reading the old slug and writing the new one
+ * separately races with a second run (retry, manual rotation, overlapping cron)
+ * and would record the wrong slug as retired.
+ * Returns null if the creator vanished; throws on a unique violation, which the
+ * caller treats as "picked a slug that just got taken" and retries.
+ */
+export async function rotateCreatorSlug(
+  creatorId: string,
+  nextSlug: string
+): Promise<DBCreator | null> {
+  const rows = await query<DBCreator>(
+    `WITH current AS (
+       SELECT slug FROM charmlink_creators WHERE id = $1
+     ), updated AS (
+       UPDATE charmlink_creators
+          SET slug = $2, slug_rotation_last_at = NOW(), updated_at = NOW()
+        WHERE id = $1
+        RETURNING *
+     ), retired AS (
+       INSERT INTO charmlink_slug_history (creator_id, slug, retired_at)
+       SELECT $1, current.slug, NOW()
+         FROM current
+        WHERE current.slug <> $2
+     )
+     SELECT * FROM updated`,
+    [creatorId, nextSlug]
+  );
+  return rows[0] ?? null;
+}
+
+/**
+ * Domain → current slug, plus the tokens a path on that domain may carry.
+ *
+ * Middleware needs both: the domain root always serves the creator, and a
+ * `/<token>` path serves it too when the token is this creator's current or a
+ * retired slug. Restricting the list to this creator is what stops
+ * aussieprincess.com/<someone-else> serving another creator's page (the bug
+ * app/not-found.tsx was built for).
+ */
+export async function getSlugTokensForDomain(
+  domain: string
+): Promise<{ slug: string; tokens: string[] } | null> {
+  const rows = await query<{ id: string; slug: string }>(
+    `SELECT id, slug FROM charmlink_creators WHERE custom_domain = $1 LIMIT 1`,
+    [domain]
+  );
+  const creator = rows[0];
+  if (!creator) return null;
+  const past = await query<{ slug: string }>(
+    `SELECT slug FROM charmlink_slug_history
+      WHERE creator_id = $1 AND retired_at IS NOT NULL
+      ORDER BY retired_at DESC
+      LIMIT 20`,
+    [creator.id]
+  );
+  return { slug: creator.slug, tokens: [creator.slug, ...past.map((p) => p.slug)] };
+}
+
+/** This creator's own recent slugs, newest first — the tails to avoid repeating. */
+export async function getRecentSlugsForCreator(
+  creatorId: string,
+  limit = 12
+): Promise<string[]> {
+  const rows = await query<{ slug: string }>(
+    `SELECT slug FROM charmlink_slug_history
+      WHERE creator_id = $1
+      ORDER BY retired_at DESC NULLS FIRST
+      LIMIT $2`,
+    [creatorId, limit]
+  );
+  return rows.map((r) => r.slug);
+}
+
+/** Where an old link should go now. Null = never a slug, or a creator that's gone. */
+export async function getLiveSlugForRetiredSlug(slug: string): Promise<string | null> {
+  const rows = await query<{ slug: string }>(
+    `SELECT c.slug
+       FROM charmlink_slug_history h
+       JOIN charmlink_creators c ON c.id = h.creator_id
+      WHERE h.slug = $1
+        AND h.retired_at IS NOT NULL
+      ORDER BY h.retired_at DESC
+      LIMIT 1`,
+    [slug]
+  );
+  return rows[0]?.slug ?? null;
+}
+
+export async function setSlugRotation(creatorId: string, enabled: boolean): Promise<DBCreator | null> {
+  const rows = await query<DBCreator>(
+    `UPDATE charmlink_creators
+        SET slug_rotation_enabled = $2, updated_at = NOW()
+      WHERE id = $1
+      RETURNING *`,
+    [creatorId, enabled]
   );
   return rows[0] ?? null;
 }
