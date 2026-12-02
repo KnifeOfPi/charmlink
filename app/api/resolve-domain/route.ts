@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getCreatorByDomain } from "../../../lib/db";
+import { getSlugTokensForDomain } from "../../../lib/db";
 import { verifyInternal } from "../../../lib/internal-token";
 
 export const runtime = "nodejs";
@@ -22,9 +22,13 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const creator = await getCreatorByDomain(domain);
-    return NextResponse.json({ slug: creator?.slug ?? null });
+    const resolved = await getSlugTokensForDomain(domain);
+    return NextResponse.json({
+      slug: resolved?.slug ?? null,
+      // Paths this domain may legally carry: the current slug and retired ones.
+      tokens: resolved?.tokens ?? [],
+    });
   } catch {
-    return NextResponse.json({ slug: null });
+    return NextResponse.json({ slug: null, tokens: [] });
   }
 }

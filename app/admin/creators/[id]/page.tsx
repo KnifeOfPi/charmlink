@@ -70,6 +70,9 @@ interface DBCreator {
   autoredirect_link_id: string | null;
   /** False ⇒ scrapers see the real page instead of the decoy. */
   cloak_enabled: boolean;
+  /** True ⇒ the slug rotates daily; Slack tells the VA the new bio link. */
+  slug_rotation_enabled: boolean;
+  slug_rotation_last_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -1602,6 +1605,37 @@ export default function EditCreatorPage({ params }: { params: Promise<{ id: stri
                   <p className="text-amber-500 text-xs">
                     This domain is currently unprotected. Save reverts it the moment
                     you switch it back on.
+                  </p>
+                )}
+                <p className="text-muted-foreground text-xs">Save to apply.</p>
+              </CardContent>
+            </Card>
+
+            <Card className={form.slug_rotation_enabled ? "border-emerald-500/40" : undefined}>
+              <CardHeader className="pb-3">
+                <CardTitle className="text-base">Daily slug rotation</CardTitle>
+                <CardDescription>
+                  Off by default. When on, the cron job gives this site a new slug
+                  every morning (anna123 → annax_482 → anna4821x) and posts the new
+                  bio link to Slack. The old slug keeps working — it is rewritten to
+                  the live one — so a late bio update costs nothing. For a custom
+                  domain this only changes anything if the bio link uses the path
+                  form (domain.com/slug); the bare domain always works.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-2">
+                <div className="flex items-center gap-2">
+                  <Switch
+                    checked={!!form.slug_rotation_enabled}
+                    onCheckedChange={(v) => setForm({ ...form, slug_rotation_enabled: v })}
+                  />
+                  <Label className="text-xs">
+                    {form.slug_rotation_enabled ? "Rotating daily" : "Static slug"}
+                  </Label>
+                </div>
+                {form.slug_rotation_last_at && (
+                  <p className="text-muted-foreground text-xs">
+                    Last rotated {new Date(form.slug_rotation_last_at).toLocaleString()}
                   </p>
                 )}
                 <p className="text-muted-foreground text-xs">Save to apply.</p>

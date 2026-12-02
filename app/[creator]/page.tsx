@@ -1,5 +1,5 @@
 import { cache } from "react";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { headers, cookies } from "next/headers";
 import { after } from "next/server";
 import { looksSynthetic } from "../../lib/synthetic-traffic";
@@ -7,6 +7,7 @@ import { Metadata } from "next";
 import {
   getCreatorBySlug,
   getCreatorLinks,
+  getLiveSlugForRetiredSlug,
   recordEvent,
   AUTOREDIRECT_SSR_SESSION_ID,
 } from "../../lib/db";
@@ -135,6 +136,12 @@ export default async function CreatorPageServer({ params, searchParams }: PagePr
   // active creator — the creator's own domain is serving the decoy 404 —
   // which went unnoticed on 2026-10-15 (slug "Account 2"). Say so loudly.
   if (!dbCreator) {
+    // A retired slug from daily rotation: send the visitor to the live one
+    // instead of 404ing. Covers shared-domain bio links and anything someone
+    // bookmarked — the custom-domain equivalent is handled in middleware.
+    const liveSlug = await getLiveSlugForRetiredSlug(slug);
+    if (liveSlug) redirect(`/${liveSlug}`);
+
     const customDomain = (await headers()).get("x-custom-domain");
     if (customDomain) {
       console.warn(`[creator:page] ${customDomain} maps to slug "${slug}" but no active creator has it — the domain is serving the decoy 404`);
