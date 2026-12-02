@@ -1,6 +1,6 @@
 # CharmLink New-Domain Troubleshooting
 
-*Last reviewed: 2026-06-01*
+*Last reviewed: 2026-12-02*
 
 ## TL;DR for non-engineers (Kayla)
 
@@ -11,6 +11,44 @@ When you add a new domain and the link page **errors with "SSL handshake failed"
 3. The engineer runs one command (`npm run cf-heal -- yourdomain.com`) and the domain is fixed within 2–3 minutes.
 
 That's it. You don't need to do anything else. **The fix is well-known, automated, and idempotent** — re-running can never break a working domain.
+
+---
+
+## Before healing: is the domain actually broken?
+
+Since 2026-10-07 every zone managed-challenges datacenter networks (AWS, Google Cloud,
+DigitalOcean, Azure). A monitor, bot or script running **on a server** therefore gets
+Cloudflare's challenge on every creator homepage — HTTP `403` with a `cf-mitigated: challenge`
+header — while real visitors on phones and home internet are served normally.
+
+That is how a Slack bot came to report ~75 "still 403 / heal failed" domains that were all
+fine. **A 403 from a server is not an outage, and Heal cannot "fix" it** (there is nothing
+wrong with DNS or the certificate).
+
+The check that works from anywhere:
+
+```bash
+npm run domain-health                 # every active creator domain (needs DATABASE_URL)
+npm run domain-health -- a.com b.com  # just these
+npm run domain-health -- --json       # for a bot / monitor
+```
+
+It probes `https://<domain>/.well-known/acme-challenge/probe`, the one path the WAF lets through
+by design. One request proves DNS, TLS, the Cloudflare proxy, the Vercel origin and certificate
+renewal all work.
+
+| Result | Meaning | Action |
+|---|---|---|
+| ✅ OK — `404` via Cloudflare | Healthy | None |
+| ⚠️ `404`, not via Cloudflare | Serving, but no WAF (zone not on Cloudflare) | Move nameservers to Cloudflare |
+| ⚠️ `200` / other | Something else is answering (parking page, registrar) | Check DNS points at Vercel |
+| ❌ `403` + `cf-mitigated` | Certificate renewal blocked by our WAF | See "certificate never renews" below |
+| ❌ `5xx` / unreachable | Down | `npm run cf-heal -- <domain>` |
+
+It exits `1` only when something FAILs, so a monitor should alert on the exit code (or on
+`"fail" > 0` in `--json`), never on warnings. **Any bot that reports domain health to Slack
+should use this script, not a request to `/`.** A phone check is still the ground truth for
+"can a visitor see the page".
 
 ---
 
@@ -160,18 +198,16 @@ a JavaScript interstitial. This blocked renewal on 12 domains for four months
 ### Detect it
 
 One probe, from any datacenter IP. A clean `404` is healthy — it means the
-request reached our app and there was no token at that path. A `403` is the bug:
+request reached our app and there was no token at that path. A `403` is the bug.
+`npm run domain-health` runs exactly this probe across every active domain and
+flags it as `cert renewal BLOCKED by WAF`. For one domain by hand:
 
 ```bash
-for d in $(psql "$DATABASE_URL" -tAc \
-  "SELECT custom_domain FROM charmlink_creators WHERE is_active AND custom_domain IS NOT NULL"); do
-  code=$(curl -sS -o /dev/null --max-time 15 -w '%{http_code}' \
-    "https://$d/.well-known/acme-challenge/probe")
-  [ "$code" = "403" ] && echo "BLOCKED: $d"
-done
+curl -sS -o /dev/null --max-time 15 -w '%{http_code}\n' \
+  "https://DOMAIN/.well-known/acme-challenge/probe"
 ```
 
-Run this whenever WAF rules change. It is the only cheap check that catches the
+Run `npm run domain-health` whenever WAF rules change. It is the only cheap check that catches the
 failure before a cert expires.
 
 ### Fix it
@@ -188,6 +224,10 @@ skip rule added after the challenging rule never executes. Insert at
 `"position": {"index": 1}`. On a zone already at the Free plan's 5-rule cap
 there is no room for a 6th rule — narrow the existing rules' expressions in
 place instead, which has the same effect and no ordering risk.
+
+Zones provisioned since 2026-10-07 get `charmlink:acme-http01-bypass` as
+rule 1 automatically (`WAF_RULES` in `lib/cloudflare.ts`), so this only
+applies to older zones or to a rule someone adds by hand ahead of the bypass.
 
 ### Verify with CT, not cf-heal
 
@@ -295,6 +335,11 @@ Symptom: new CharmLink domain shows 525 SSL handshake failed for >15min
   │  curl -sI https://yourdomain.com/        │
   └──────────────────────────────────────────┘
 
+  First, confirm it's really down (a 403 from a server is NOT down):
+  ┌──────────────────────────────────────────┐
+  │  npm run domain-health -- yourdomain.com │
+  └──────────────────────────────────────────┘
+
   Non-engineer (Kayla, KOPi):
   ┌──────────────────────────────────────────┐
   │  Open /admin/domains.                    │
@@ -311,6 +356,7 @@ Symptom: NONE. The site is up and every dashboard is green, but the
 
   Detect (run after ANY WAF rule change):
   ┌────────────────────────────────────────────────────────┐
+  │  npm run domain-health        # all domains, or:       │
   │  curl -so/dev/null -w '%{http_code}' \                  │
   │    https://DOMAIN/.well-known/acme-challenge/probe     │
   │                                                        │
@@ -333,4 +379,6 @@ Symptom: NONE. The site is up and every dashboard is green, but the
 - [CHARMLINK-STATE-2026-05-13.md](./CHARMLINK-STATE-2026-05-13.md) — phase history; Phase 7 (2026-05-29) introduced the `cf-heal` CLI.
 - `lib/cloudflare.ts` — `provisionZone()`, `setRecordProxied()`, `ensureProxiedDnsRecord()`.
 - `scripts/cf-heal.ts` — the heal CLI.
+- `scripts/domain-health.ts` — the monitor probe (`npm run domain-health`); safe from any IP.
+- `scripts/cf-rules-backfill.ts` — WAF rules / `x-client-asn` / bot protection only, every zone, dry run by default.
 - `scripts/cf-backfill.ts` — bulk re-provision (more aggressive than heal; rewrites WAF + settings).

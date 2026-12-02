@@ -2,7 +2,10 @@
 
 This is the "pick it up cold weeks later" doc. Reads top-to-bottom and assumes
 no prior context. For deep history per phase, see `memory/` daily logs
-referenced inline. **Last updated:** 2026-10-07 (Phase 15 — Phase 14 took every
+referenced inline. **Last updated:** 2026-12-02 (docs sweep: §2 Phase 16 row
+for #22/#23, §5 env vars, §6 schema + migrations, §10 open items, §11 — and
+`README.md`, `docs/PHASE-3-CLOUDFLARE.md` and `docs/NEW-DOMAIN-TROUBLESHOOTING.md`
+brought in line with the code). Before that, 2026-10-07 (Phase 15 — Phase 14 took every
 creator domain down for 37 minutes on 2026-10-06; fixed, and every Phase 14
 signal that would have blocked real visitors now runs in shadow (log-only)
 mode — see §2 Phase 15 row and §4). Before that, 2026-10-06 (Phase 14 — hardening:
@@ -42,8 +45,9 @@ in-app WebView.
 
 ## 2. Current Production Status
 
-Phases 1–13 are **shipped + live**; `main` = `9113a84`, production deployment
-`dpl_AuxqZnDxmxVySfncWaxR27dgNqui` READY (checked 2026-09-25). Phase 12 sweep:
+Phases 1–16 are **shipped + live**; `main` = `d543b00` (#24, 2026-11-19) as of
+2026-12-02. `main` is protected (PR + Vercel check required) and every merge
+deploys to production; check Vercel for the current deployment id. Phase 12 sweep:
 2026-09-18, verified against
 production DB queries and live Vercel deployment/runtime-log checks (not just
 "the commit merged") — see §7.9 for how that verification worked. Phase 12 in
@@ -81,6 +85,7 @@ they are unusually detailed.
 | 13 | **2026-09-22** The certificate blind spot. `charmlink:challenge-datacenter-asns`, shipped 2026-05-10, managed-challenged AMAZON-02/AMAZON-AES/GOOGLE-CLOUD-PLATFORM — the exact ranges Let's Encrypt validates from. Every ACME HTTP-01 validation on a zone carrying that rule got a JavaScript interstitial, which a validator cannot solve, so origin certs silently stopped renewing. Real visitors were never affected, which is why it survived four months: the failure was invisible from every angle anyone looked from. It surfaced only when hannazuki.com became the first cert to come due (3 Jul → 1 Oct). A probe of all 73 active domains found **12** returning `403 cf-mitigated=challenge` on `/.well-known/acme-challenge/`, and the correlation with real issuance was exact — all 20 certs issued 3–22 Sep were unchallenged domains, zero of the 12 renewed. Fixed across 14 zones by exempting the ACME path (position-1 skip rule where the Free plan's 5-rule cap left room, expression narrowing where it did not); verified narrow, with `/` still challenged. Two second-order findings: the ASN list was mislabelled in this document as "AWS-GovCloud, Tencent", names that hid the connection to our own CA; and the same rules challenge Meta's ASN 32934, which is where Meta crawls landing pages from for **paid ad review**. | `fb9e2a3`, `77633e2` |
 | 14 | **2026-10-06** Maximum hardening. The dormant datacenter-ASN detection was activated via CF Transform Rules (`x-client-asn` = `ip.src.asnum` on all 50 zones). IPQualityScore proxy/VPN detection added (catches residential proxies that bypass ASN checks). Browser fingerprinting (20+ signals: webdriver, window.chrome, AudioContext 24000Hz, WebGL SwiftShader, deviceMemory, screen.availTop, mediaDevices, RTT=0, pdfViewerEnabled, Google TTS voices, canvas hash) catches headless Chrome. Behavioral analysis (mouse/touch/scroll/click patterns, entropy, timing) catches bots that pass fingerprinting. Fingerprint rotation detection (>3 distinct fingerprints per IP in 24h) catches evasion attempts. Turnstile escalation activated (LOW confidence → challenge). 404 decoy on custom domains (no more Next.js 404 fingerprint leaks). Beacon rate limits (60/min track+pageview, 30/min autoredirect+escape-fallback). Internal route auth (HMAC-gated resolve-domain, resolve-creator-meta, creators). IP source hardened (`cf-connecting-ip` preferred). ABP decoupled from BFM (always blocks GPTBot/ClaudeBot/Bytespider). Resolver cache TTL fixed (30s failures, 5min success). Age gate enforced on `/api/redirect/[linkId]`. Admin gate on `/api/creators`. | `b78450e`, `f251a05`, `b2ecdb2` |
 | 15 | **2026-10-06/07** Phase 14 outage and correction. Phase 14 imported Node `crypto` into `middleware.ts`/`lib/decoy/cloak.ts`; middleware runs on the **edge runtime**, which has no `crypto`, so every request threw, domain resolution returned null and **every custom domain served the bare CharmLink app root from 16:08 to 16:45 UTC** (premium clicks 32 → 0). Rolled back, then fixed with Web Crypto (`lib/internal-token.ts`, #17). Reading the Phase 14 code against real traffic showed its client-side checks would have decoyed real visitors once domains resolved — behaviour was sampled at page load before any interaction (flags everyone), the "3 weak fingerprint signals" rule matched every iPhone, rotation counted per-load values across carrier-NAT IPs, and the ASN list included the CDNs iCloud Private Relay/WARP exit through. First production traffic after the fix confirmed it: every real visitor's shadow log carried `no-mouse-movement, instant-interaction, no-scroll`. All of those now run in **shadow mode** (logged as `[links] shadow …`, not enforced); only near-certain tells decoy (§4). Added: traffic watchdog → Slack (#18), `npm run check:visitor-signals` / `check:traffic-watchdog` regression checks, self-hosted fonts so builds no longer fail when Google Fonts doesn't answer (#19). | `5c18666` (#17), `1512794` (#18), `606e1d8` (#19) |
+| 16 | **2026-10-15/23** Operations fixes. (a) A creator created as slug `Account 2` (capital, space) could never be looked up, so its domain served a 404; the row was renamed and the creators API now normalises (`"Account 2"` → `account-2`) and rejects slugs outside `^[a-z0-9][a-z0-9_-]{0,63}$` or reserved paths, and domains are normalised too (`lib/slug.ts`, `npm run check:slug`). `app/[creator]/page.tsx` logs a warning when a custom domain maps to a missing creator. (b) A Slack domain monitor probing `/` from a server reported ~75 healthy domains as "still 403 / heal failed", because every zone now challenges datacenter IPs. `npm run domain-health` replaces it: it probes the ACME path, reads domains from the DB, and exits 1 only on real failures. | `ba2dd03` (#22), `392d95f` (#23) |
 
 See `memory/archive-2026-05-10.md` for Phase 1–3 ship-day notes and
 `memory/2026-05-11.md` for everything Phase 4 + 5 day-of.
@@ -295,8 +300,10 @@ When a request hits `hannazuki.com/waifuzukii`:
 | `CHARMLINK_ADMIN_KEY` | Admin route bearer auth | yes |
 | `CHARMLINK_LINK_TOKEN_SECRET` | Signs link tokens. As of Phase 8, `lib/link-token.ts` **throws on startup in production** if this is unset instead of falling back to the dev secret hardcoded in that file — a misconfigured deploy fails loudly instead of signing every token with a value that's public in this repo. | yes |
 | `KV_REST_API_URL` / `KV_REST_API_TOKEN` | Vercel KV — backs the links-API rate limiter (30/min), the age-confirm rate limiter (10/min), and the honeypot ban list. Unset = rate limiting silently disabled and the honeypot can't ban at all (both fail open, not closed). Confirmed provisioned as of Phase 8 — the `/api/admin/bans` endpoint depends on it. | yes (prod) |
-| `CLOUDFLARE_API_TOKEN` | CF provisioning (DNS + WAF + Settings) | optional, but unset = no auto-provision |
-| `VERCEL_API_TOKEN` | Adds domains to Vercel project | yes for domain adds |
+| `CLOUDFLARE_API_TOKEN` | CF provisioning (DNS + Rulesets WAF + `x-client-asn` transform + settings + bot protection) and Turnstile hostname sync. Account-owned `cfat_` token: verify at `/accounts/{id}/tokens/verify`, **not** `/user/tokens/verify` (which reports it invalid). Permissions: `docs/PHASE-3-CLOUDFLARE.md` | optional, but unset = no auto-provision |
+| `CLOUDFLARE_ACCOUNT_ID` | Turnstile widget sync + token verification | yes with the CF token |
+| `VERCEL_API_TOKEN` | Adds domains to Vercel project, issues certs | yes for domain adds |
+| `VERCEL_PROJECT_ID` / `VERCEL_TEAM_ID` | Domain + cert API scope. `VERCEL_TEAM_ID` auto-resolves if unset (§2 Phase 7.6) | yes for domain adds |
 | `TURNSTILE_SECRET_KEY` | Server-side Turnstile verify | optional (gracefully skipped) |
 | `NEXT_PUBLIC_TURNSTILE_SITE_KEY` | Public widget key (`Charmlink` widget) | optional (gracefully skipped) |
 | `CHARMLINK_ENABLE_BFM` | Set `1` to flip CF Bot Fight Mode on — **leave unset** | no |
@@ -306,9 +313,9 @@ When a request hits `hannazuki.com/waifuzukii`:
 | `BLOB_READ_WRITE_TOKEN` | Auto-injected by Vercel when a Blob store is connected to the project. Required at runtime for `/api/admin/avatar` uploads. **Currently enabled** — store `charmlink-blob` (id `store_fmeJquaTvcKmJHZU`, public, iad1) connected 2026-05-13 via API. If you ever add Blob to a fresh project, **force a redeploy afterwards** — builds that completed before the env var was injected won't have access to the token. | yes (prod) |
 
 Token / secret storage off-repo:
-- CF token: `~/.openclaw/cloudflare-token` (currently `cfat_sUuTw...` — **lacks
-  `cache:purge` scope**; refresh if you need bulk edge flush). CF Account ID
-  `1a52ed006170bc939725fbff79827c23`.
+- CF token: `~/.openclaw/cloudflare-token` and Vercel env. Rotated in Oct 2026;
+  the older token **lacked `cache:purge` scope** — check the current one before
+  relying on a bulk edge flush. CF Account ID `1a52ed006170bc939725fbff79827c23`.
 
 ---
 
@@ -327,15 +334,25 @@ Shared instance with CharmaSutra. Tables:
 - `charmlink_creator_domains` — join table for multi-domain creators
   (`creator_id`, `domain`, `is_primary`); a trigger syncs the primary row back
   to `charmlink_creators.custom_domain` — never write that column directly
-- `kv_*` (Vercel KV) — rate limit counters, ban list
+- `charmlink_models` — the person a group of sites belongs to (Phase 9);
+  `charmlink_creator_avatars` — her candidate photos
+- `charmlink_event_write_failures` — events that failed to insert (Phase 12)
+- `charmlink_incidents` — hand-entered platform enforcement log (Phase 15,
+  `/admin/incidents`, RLS on)
+- `kv_*` (Vercel KV) — rate limit counters, ban list, traffic-watchdog state
 
-Migrations live in `supabase/migrations/`. Three so far: honeypot logs
-(`20260508000000_create_honeypot_logs.sql`), Phase-5 cloak toggle
-(`20260511000000_add_cloak_enabled.sql`), and the Phase-6/7
-`charmlink_creator_domains` table + sync trigger
-(`20260529000000_create_creator_domains.sql`, most recent — this table had been
-applied out-of-band and was undocumented in-repo until this migration was
-added). Run via Vercel-deployed migration script or feed SQL to Nate (no local
+**RLS:** on for `honeypot_logs` and every `charmlink_` table but two (no policies — the app uses its
+privileged connection). **Off** on `charmlink_models` and
+`charmlink_event_write_failures` (§10). Checked against the database 2026-12-02.
+
+Migrations live in `supabase/migrations/` (15 as of 2026-12-02), applied via
+the Supabase connector's `apply_migration` or by hand. The creators/links/events
+base schema predates them and lives in `scripts/migrate*.ts`. Notable:
+`20260529000000_create_creator_domains.sql` (join table + sync trigger, applied
+out-of-band before it was committed), `20260828000000_create_models_grouping.sql`
+(Phase 9), `20260904000000_event_write_failures.sql`,
+`20261007000000_incidents.sql`, and `20261019_add_show_in_decoy.sql` (#24 — note
+the short timestamp; it still sorts last). Run via Vercel-deployed migration script or feed SQL to Nate (no local
 DATABASE_URL on Cepheus machine).
 
 ---
@@ -982,6 +999,12 @@ These were on the radar but not done. Pick up as needed.
     label analytics offline, not inline.
   - `charmlink_models` and `charmlink_event_write_failures` have RLS off —
     readable through Supabase's public API if an anon key is exposed.
+  - **Turnstile widget is full.** A Free-plan widget allows 10 hostnames, so
+    domains added since cannot be put on its allow-list (the sync logs the
+    failure; the domain add still succeeds). Turnstile cannot render on those
+    domains. Needs a second widget or a paid plan.
+  - **Monitors:** any bot reporting domain health must use
+    `npm run domain-health` (ACME-path probe), not a request to `/`.
 
 - **CF token refresh** with `cache:purge` scope (current token can't bulk flush
   edge). Not blocking — most responses are `cf-cache-status: DYNAMIC` — but
@@ -1245,9 +1268,12 @@ numbers joined on the per-link tracking codes already in the premium URLs
    verify live. In a claude.ai cloud session, a push to `main` is gated as a
    production deploy and needs the operator's explicit go-ahead in that session;
    pushing to the working branch is not.
-5. Anything CF-related: check both legacy `/zones/<id>/firewall/rules` AND
-   modern `/zones/<id>/rulesets` — edge rules can silently block what app code
-   expects to handle.
+5. Anything CF-related: check the zone's Rulesets entrypoints
+   (`/zones/<id>/rulesets/phases/http_request_firewall_custom/entrypoint` and
+   `.../http_request_late_transform/entrypoint`) — edge rules can silently block
+   what app code expects to handle. The legacy `/firewall/rules` API is shut
+   down (Oct 2026). After any
+   rule change, run `npm run domain-health`.
 6. **Before trusting any analytics number, read §7.11 and §7.12.** Two of the
    three worst bugs found in this project were measurement bugs that made real
    behaviour look like something it wasn't, and both survived months because
